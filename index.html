@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <title>Gully Racer</title>
+  <meta name="description" content="Race autorickshaws through your own street.">
+  <meta name="theme-color" content="#1d1b2a">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='88'>🛺</text></svg>">
+</head>
+<body data-state="menu">
+  <canvas id="view" aria-label="Game view"></canvas>
+
+  <section id="menu" class="panel">
+    <h1>Gully<br>Racer</h1>
+    <p id="challenge" hidden></p>
+    <p class="lead">Race autos through your own street.</p>
+    <form id="search">
+      <label for="place">Where are we racing?</label>
+      <div class="row">
+        <input id="place" name="place" autocomplete="off" placeholder="Your street, college or city" maxlength="120">
+        <button type="submit" class="ghost">Find</button>
+        <button type="button" id="near" class="ghost">Near me</button>
+      </div>
+    </form>
+    <p id="status" role="status"></p>
+    <button id="go" class="main" disabled>Loading map</button>
+    <p class="keys"><b>Arrow keys</b> drive <b>Space</b> drift <b>H</b> horn <b>R</b> reset <b>M</b> mute</p>
+    <p class="credit">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>, Overture Maps Foundation. Imagery: Esri, Maxar, Earthstar Geographics</p>
+  </section>
+
+  <div id="hud">
+    <div id="pos"><strong>1</strong><span>of 4</span></div>
+    <div id="clock">0:00.0</div>
+    <div id="speed"><strong>0</strong><span>km/h</span></div>
+    <canvas id="map" width="320" height="320" aria-hidden="true"></canvas>
+    <p id="hint" role="status"></p>
+    <p id="mapcredit">© OpenStreetMap contributors, Overture Maps Foundation. Imagery: Esri, Maxar, Earthstar Geographics</p>
+  </div>
+  <div id="count" aria-live="assertive"></div>
+
+  <div id="touch">
+    <button data-key="left" aria-label="Steer left">◀</button>
+    <button data-key="right" aria-label="Steer right">▶</button>
+    <span></span>
+    <button data-key="drift">Drift</button>
+    <button data-key="brake">Brake</button>
+  </div>
+
+  <section id="result" class="panel" hidden>
+    <h2 id="verdict"></h2>
+    <p id="time"></p>
+    <p id="best"></p>
+    <button id="again" class="main">Race again</button>
+    <div class="row">
+      <button id="share" class="ghost">Copy challenge link</button>
+      <button id="next" class="ghost">New track</button>
+      <button id="move" class="ghost">Change place</button>
+    </div>
+  </section>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
