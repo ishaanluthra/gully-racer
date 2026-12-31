@@ -25,18 +25,20 @@
     </form>
     <p id="status" role="status"></p>
     <button id="go" class="main" disabled>Loading map</button>
-    <p class="keys"><b>Arrow keys</b> drive <b>Space</b> drift <b>H</b> horn <b>R</b> reset <b>M</b> mute</p>
-    <p class="credit">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>, Overture Maps Foundation. Imagery: Esri, Maxar, Earthstar Geographics</p>
+    <button id="roam" class="ghost wide" disabled>Explore freely</button>
+    <p class="keys"><b>Arrow keys</b> drive <b>Space</b> drift <b>C</b> view <b>H</b> horn <b>R</b> reset <b>M</b> mute</p>
+    <p class="credit">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>, Overture Maps Foundation. Heights: Google Open Buildings. Imagery: Esri, Maxar, Earthstar Geographics</p>
   </section>
 
   <div id="hud">
-    <div id="pos"><strong>1</strong><span>of 4</span></div>
+    <div id="pos"><strong>1</strong><span id="postext">of 4</span></div>
     <div id="clock">0:00.0</div>
     <div id="speed"><strong>0</strong><span>km/h</span></div>
     <canvas id="map" width="320" height="320" aria-hidden="true"></canvas>
     <p id="hint" role="status"></p>
-    <p id="mapcredit">© OpenStreetMap contributors, Overture Maps Foundation. Imagery: Esri, Maxar, Earthstar Geographics</p>
+    <p id="mapcredit">© OpenStreetMap contributors, Overture Maps Foundation. Heights: Google Open Buildings. Imagery: Esri, Maxar, Earthstar Geographics</p>
   </div>
+  <button id="quit" class="ghost">Menu</button>
   <div id="count" aria-live="assertive"></div>
 
   <div id="touch">
@@ -45,6 +47,7 @@
     <span></span>
     <button data-key="drift">Drift</button>
     <button data-key="brake">Brake</button>
+    <button data-key="gas">Go</button>
   </div>
 
   <section id="result" class="panel" hidden>

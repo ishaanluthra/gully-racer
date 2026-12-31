@@ -14,11 +14,22 @@ export const speedOf = (b: Body) => { const f = forward(b.heading); return b.v[0
 export class Ground {
   private walls = new SegmentGrid<null>()
   private roads = new SegmentGrid<number>()
+  private names = new SegmentGrid<string>(60)
   constructor(area: Area, solid: { p: V2; heading: number }[] = []) {
     for (const w of area.walls) this.walls.add(w.a, w.b, null)
     for (const c of solid) { const f = forward(c.heading); this.walls.add([c.p[0] - f[0] * 1.5, c.p[1] - f[1] * 1.5], [c.p[0] + f[0] * 1.5, c.p[1] + f[1] * 1.5], null) }
     for (const { ring } of area.buildings) ring.forEach((a, i) => this.walls.add(a, ring[(i + 1) % ring.length], null))
-    for (const r of area.roads) if (r.drivable) for (let i = 1; i < r.pts.length; i++) this.roads.add(r.pts[i - 1], r.pts[i], r.width / 2)
+    for (const r of area.roads) if (r.drivable) for (let i = 1; i < r.pts.length; i++) { this.roads.add(r.pts[i - 1], r.pts[i], r.width / 2); this.names.add(r.pts[i - 1], r.pts[i], r.name ?? '') }
+  }
+
+  /** The closest road, for its name and for putting the driver back on it. */
+  nearest(p: V2) {
+    let best: { p: V2; dir: V2; name: string; d: number } | null = null
+    for (const { a, b, data } of this.names.near(p)) {
+      const q = closestOnSegment(p, a, b), d = Math.hypot(p[0] - q[0], p[1] - q[1]), l = Math.hypot(b[0] - a[0], b[1] - a[1])
+      if (l && (!best || d < best.d)) best = { p: q, dir: [(b[0] - a[0]) / l, (b[1] - a[1]) / l], name: data, d }
+    }
+    return best
   }
 
   onRoad(p: V2) {

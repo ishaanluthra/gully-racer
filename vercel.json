@@ -1,0 +1,1 @@
+{ "rewrites": [{ "source": "/heights/:path*", "destination": "https://storage.googleapis.com/open-buildings-temporal-data/:path*" }] }

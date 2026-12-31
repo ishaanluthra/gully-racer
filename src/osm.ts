@@ -3,11 +3,11 @@ import { clamp, closestOnSegment, dist, SegmentGrid, segmentsCross, signedArea, 
 export const RADIUS = 800
 
 export interface Place { name: string; lat: number; lon: number }
-export interface Road { pts: V2[]; nodes: number[]; kind: string; width: number; drivable: boolean; oneway?: boolean }
-export interface Building { ring: V2[]; height: number; seed: number }
+export interface Road { pts: V2[]; nodes: number[]; kind: string; width: number; drivable: boolean; oneway?: boolean; name?: string }
+export interface Building { ring: V2[]; height: number; seed: number; kind?: string; name?: string }
 export interface Wall { a: V2; b: V2; kind: 'wall' | 'fence' | 'hedge' }
 export interface Area extends Place {
-  walls: Wall[]; pillars: V2[]; gates: V2[]; poles: V2[]; rails: V2[][]; signs: { p: V2; text: string }[]
+  walls: Wall[]; pillars: V2[]; gates: V2[]; poles: V2[]; rails: V2[][]; signals: V2[]; signs: { p: V2; text: string }[]
   roads: Road[]; buildings: Building[]; water: V2[][]; green: V2[][]; trees: V2[]
 }
 
@@ -41,7 +41,7 @@ export function buildingHeight(tags: Record<string, string>, footprint: number, 
 export function parseArea(place: Place, elements: OsmElement[]): Area {
   const kx = 111320 * Math.cos((place.lat * Math.PI) / 180)
   const flat = (p: LatLon): V2 => [(p.lon - place.lon) * kx, (place.lat - p.lat) * 111320]
-  const area: Area = { ...place, roads: [], buildings: [], water: [], green: [], trees: [], walls: [], pillars: [], gates: [], poles: [], rails: [], signs: [] }
+  const area: Area = { ...place, roads: [], buildings: [], water: [], green: [], trees: [], walls: [], pillars: [], gates: [], poles: [], rails: [], signals: [], signs: [] }
   const lines: { pts: V2[]; kind: Wall['kind'] }[] = []
 
   for (const e of elements) {
@@ -51,6 +51,7 @@ export function parseArea(place: Place, elements: OsmElement[]): Area {
       const p = flat({ lat: e.lat, lon: e.lon })
       if (tags.natural === 'tree') area.trees.push(p)
       else if (GATES.has(tags.barrier)) area.gates.push(p)
+      else if (tags.highway === 'traffic_signals') area.signals.push(p)
       else if (tags.power === 'pole' || tags.highway === 'street_lamp') area.poles.push(p)
       if (tags.name && !tags.highway) area.signs.push({ p, text: tags['name:en'] ?? tags.name })
       continue
@@ -69,7 +70,7 @@ export function parseArea(place: Place, elements: OsmElement[]): Area {
     if (tags.highway) {
       if (tags.area === 'yes' || (tags.tunnel && tags.tunnel !== 'no')) continue
       const width = WIDTHS[tags.highway]
-      area.roads.push({ pts, nodes: e.nodes ?? [], kind: tags.highway, width: width ?? 2.2, drivable: !!width, oneway: tags.oneway === 'yes' || tags.junction === 'roundabout' })
+      area.roads.push({ pts, nodes: e.nodes ?? [], kind: tags.highway, width: width ?? 2.2, drivable: !!width, oneway: tags.oneway === 'yes' || tags.junction === 'roundabout', name: tags['name:en'] ?? tags.name })
       continue
     }
     if (pts.length < 4 || dist(pts[0], pts[pts.length - 1]) > 0.01) continue
@@ -154,7 +155,10 @@ export function readPin(text: string): Place | null {
     ?? t.match(new RegExp(`@${n},${n}`)) ?? t.match(new RegExp(`^\\(?${n}\\s*,\\s*${n}\\)?$`))
   if (!m) return null
   const lat = Number(m[1]), lon = Number(m[2])
-  return Math.abs(lat) <= 85 && Math.abs(lon) <= 180 ? { name: 'Your pin', lat, lon } : null
+  // Links to a named place carry its name. Links to a bare point carry its coordinates there instead.
+  const label = t.match(/\/place\/([^/@]+)/)?.[1].replace(/\+/g, ' ').split(',').slice(0, 2).join(',').trim() ?? ''
+  const name = /\p{L}{3}/u.test(label) && !label.includes('°') ? label.slice(0, 60) : 'Your pin'
+  return Math.abs(lat) <= 85 && Math.abs(lon) <= 180 ? { name, lat, lon } : null
 }
 
 export async function findPlace(query: string): Promise<Place> {
@@ -195,15 +199,16 @@ const SERVERS = ['https://overpass-api.de/api/interpreter', 'https://overpass.pr
 export async function loadArea(place: Place): Promise<Area> {
   const at = `(around:${RADIUS},${place.lat},${place.lon})`
   const ways = ['building', 'highway', 'natural=water', 'leisure', 'landuse', 'amenity', 'barrier', 'railway'].map(k => `way[${k}]${at};`).join('')
-  const nodes = ['natural=tree', 'barrier', 'power=pole', 'highway=street_lamp', 'shop', 'amenity', 'office'].map(k => `node[${k}]${at};`).join('')
+  const nodes = ['natural=tree', 'barrier', 'power=pole', 'highway=street_lamp', 'highway=traffic_signals', 'shop', 'amenity', 'office'].map(k => `node[${k}]${at};`).join('')
   const query = `[out:json][timeout:40];(${ways}${nodes});out body geom;`
+  const more = extras(place) // starts now, so that it downloads alongside the roads
   for (const server of SERVERS) {
     try {
       const res = await fetch(server, {
         method: 'POST', body: new URLSearchParams({ data: query }), signal: AbortSignal.timeout(45000),
       })
       if (!res.ok) continue
-      return await fuller(parseArea(place, (await res.json()).elements))
+      return await fuller(parseArea(place, (await res.json()).elements), more)
     } catch { /* try the next server */ }
   }
   throw new Error('The map servers are busy. Try again in a minute.')
@@ -213,15 +218,29 @@ export async function loadBundled(id: string): Promise<Area> {
   const res = await fetch(`${import.meta.env.BASE_URL}areas/${id}.json`)
   if (!res.ok) throw new Error('Could not load the map.')
   const data = await res.json()
-  return fuller(parseArea({ name: data.name, lat: data.lat, lon: data.lon }, data.elements))
+  return fuller(parseArea({ name: data.name, lat: data.lat, lon: data.lon }, data.elements), extras(data, `${import.meta.env.BASE_URL}areas/${id}.heights`))
+}
+
+/** Building outlines and measured heights. The game still works when either is missing. */
+function extras(place: Place, saved?: string) {
+  const soft = async <T>(job: Promise<T>) => { try { return await job } catch (e) { console.warn('Some map data is not available', e); return null } }
+  return Promise.all([
+    soft(import('./overture').then(m => m.loadBuildings(place))),
+    soft(import('./heights').then(m => (saved ? m.savedHeights(place, saved) : Promise.race([m.loadHeights(place, RADIUS + 50), new Promise<null>(r => setTimeout(r, 30000, null))])))),
+  ])
 }
 
 /** Swaps in the fuller building set. If it can't be reached, the OpenStreetMap buildings stay. */
-async function fuller(area: Area): Promise<Area> {
-  try {
-    const { loadBuildings } = await import('./overture')
-    const buildings = dropBlockingBuildings({ roads: area.roads, buildings: await loadBuildings(area) })
-    if (buildings.length > area.buildings.length) area.buildings = buildings
-  } catch (e) { console.warn('Fuller building data is not available', e) }
+async function fuller(area: Area, more: ReturnType<typeof extras>): Promise<Area> {
+  const [found, heights] = await more
+  if (found) {
+    const kept = dropBlockingBuildings({ roads: area.roads, buildings: found })
+    if (kept.length > area.buildings.length) area.buildings = kept
+    for (const b of area.buildings) if (b.name) area.signs.push({ p: b.ring[0], text: b.name })
+  }
+  if (heights) {
+    const { measure } = await import('./heights')
+    for (const b of area.buildings) { const h = measure(b, heights); if (h) b.height = Math.max(3, h) }
+  }
   return area
 }

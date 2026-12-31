@@ -43,7 +43,7 @@ export async function loadBuildings(place: Place): Promise<Building[]> {
         let seed = 7
         for (const ch of id) seed = (Math.imul(seed, 31) + ch.charCodeAt(0)) >>> 0
         const tags = { height: String(q.height ?? ''), 'building:levels': String(q.num_floors ?? '') }
-        found.set(id, { ring, height: buildingHeight(tags, a, seed), seed, area: a })
+        found.set(id, { ring, height: buildingHeight(tags, a, seed), seed, area: a, kind: `${q.class ?? ''} ${q.subtype ?? ''}`, name: q['@name'] ? String(q['@name']) : undefined })
       }
     }
   }))

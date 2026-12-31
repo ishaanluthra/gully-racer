@@ -8,12 +8,13 @@ import { clamp, dist, rng, type V2 } from './geo'
 import { findPlace, loadArea, loadBundled, whereAmI, type Area } from './osm'
 import { loadPhoto } from './photo'
 import { Sound } from './sound'
-import { barricades, buildStreet, parkedCars, Traffic } from './street'
+import { makeAuto, makeCow, type Auto } from './models'
+import { barricades, buildStreet, parkedCars, Signals, Traffic } from './street'
 import { advance, along, makeTrack, type Track } from './track'
-import { buildWorld, makeAuto, makeCow, SKY, trackLine, type Auto } from './world'
+import { buildWorld, makeSky, SKY, trackLine } from './world'
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
-type State = 'menu' | 'count' | 'race' | 'done'
+type State = 'menu' | 'count' | 'race' | 'done' | 'explore'
 
 // ---------- scene ----------
 const view = $<HTMLCanvasElement>('view')
@@ -21,13 +22,14 @@ const renderer = new THREE.WebGLRenderer({ canvas: view, antialias: true, powerP
 renderer.shadowMap.enabled = true
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5))
 const scene = new THREE.Scene()
-scene.background = new THREE.Color(SKY)
+const sky = makeSky()
+scene.add(sky)
 scene.fog = new THREE.Fog(SKY, 160, 620)
 const camera = new THREE.PerspectiveCamera(62, 1, 0.3, 900)
 scene.add(new THREE.HemisphereLight(0xe8f0f5, 0x8f8a78, 2.4))
 const sun = new THREE.DirectionalLight(0xfff0d6, 2.8)
 sun.castShadow = true
-sun.shadow.mapSize.set(1024, 1024)
+sun.shadow.mapSize.set(2048, 2048)
 sun.shadow.normalBias = 0.12
 Object.assign(sun.shadow.camera, { left: -70, right: 70, top: 70, bottom: -70, near: 1, far: 320 })
 scene.add(sun, sun.target)
@@ -60,14 +62,16 @@ let area: Area | null = null
 let ground: Ground
 let track: Track
 let seed = 1
-let world: THREE.Group | null = null
+let world: ReturnType<typeof buildWorld> | null = null
 let line: ReturnType<typeof trackLine> | null = null
 let cows: { p: V2; s: number; lane: number; mesh: THREE.Group; mooed: number }[] = []
 let progress = 0, clock = 0, countdown = 0, offTrack = 0, shake = 0
 let target: number | null = null
 let mapImage: HTMLCanvasElement
 let traffic: Traffic | null = null
-let street: THREE.Group | null = null
+let signals: Signals | null = null
+let street: ReturnType<typeof buildStreet> | null = null
+let found = new Set<string>(), fines = 0, wasRed = false, toastUntil = 0, driverView = false
 let barriers: ReturnType<typeof barricades> | null = null
 
 const auto = import.meta.env.DEV && new URLSearchParams(location.search).has('auto')
@@ -75,6 +79,8 @@ const auto = import.meta.env.DEV && new URLSearchParams(location.search).has('au
 function setState(s: State) { state = s; document.body.dataset.state = s; $('result').hidden = s !== 'done' }
 const format = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`
 const bestKey = () => `gully:best:${area!.lat.toFixed(4)},${area!.lon.toFixed(4)}:${seed}`
+
+const foundKey = () => `gully:found:${area!.lat.toFixed(4)},${area!.lon.toFixed(4)}`
 
 function drop(g: THREE.Object3D | null) {
   if (!g) return
@@ -94,12 +100,13 @@ async function useArea(next: Area, nextSeed = 1) {
   area = next
   const parked = parkedCars(next)
   ground = new Ground(next, parked)
-  drop(world)
-  scene.add((world = buildWorld(next, photo, far)))
-  drop(street); drop(traffic?.mesh ?? null)
-  scene.add((street = buildStreet(next, parked)))
+  for (const g of [world, street, traffic, signals]) drop(g?.group ?? null)
+  world = buildWorld(next, photo, far)
+  street = buildStreet(next, parked)
   traffic = new Traffic(next)
-  scene.add(traffic.mesh)
+  signals = new Signals(next)
+  scene.add(world.group, street.group, traffic.group, signals.group)
+  found = new Set(JSON.parse(localStorage.getItem(foundKey()) ?? '[]'))
   mapImage = drawMap(next)
   useTrack(nextSeed)
 }
@@ -145,6 +152,30 @@ function startRace() {
   ;(document.activeElement as HTMLElement | null)?.blur()
 }
 
+function startExplore() {
+  sound.start()
+  lineUp()
+  fines = 0; wasRed = false; toastUntil = 0
+  setState('explore')
+  ;(document.activeElement as HTMLElement | null)?.blur()
+}
+
+function toast(text: string) { $('hint').textContent = text; toastUntil = performance.now() + 2600 }
+
+/** Free driving: find the real places on the map, and mind the red lights. */
+function explore() {
+  const out = Math.hypot(...player.p)
+  if (out > 770) { player.p = [(player.p[0] / out) * 770, (player.p[1] / out) * 770]; player.v = [0, 0]; toast('Edge of the map') }
+  for (const s of street?.places ?? []) if (!found.has(s.text) && dist(s.p, player.p) < 16) {
+    found.add(s.text)
+    localStorage.setItem(foundKey(), JSON.stringify([...found]))
+    sound.win(); toast(`Found ${s.text}`)
+  }
+  const f = forward(player.heading), red = speedOf(player) > 3 && !!signals?.stops(player.p, f, 9)
+  if (wasRed && !red && speedOf(player) > 3) { fines++; sound.beep(); toast(`Red light! Challan ₹${fines * 1000}`) }
+  wasRed = red
+}
+
 function finish() {
   const place = 1 + rivals.filter(r => r.done !== undefined).length
   const best = Number(localStorage.getItem(bestKey())) || Infinity
@@ -169,7 +200,8 @@ addEventListener('keydown', e => {
   if (e.repeat) return
   if (e.code === 'KeyH') sound.horn()
   if (e.code === 'KeyM') sound.toggle()
-  if (e.code === 'KeyR' && state === 'race') backToTrack()
+  if (e.code === 'KeyR' && (state === 'race' || state === 'explore')) backToTrack()
+  if (e.code === 'KeyC') driverView = !driverView
   if (e.code === 'Escape') setState('menu')
 })
 addEventListener('keyup', e => keys.delete(names[e.code]))
@@ -185,12 +217,12 @@ function controls(): Controls {
     const steer = steerTowards(player, along(track, progress + 9).p), v = speedOf(player)
     return { gas: Math.abs(steer) > 0.6 && v > 7 ? -1 : v < 16 ? 1 : 0, steer, drift: false }
   }
-  const gas = keys.has('brake') ? -1 : keys.has('gas') || coarse ? 1 : 0
+  const gas = keys.has('brake') ? -1 : keys.has('gas') || (coarse && state === 'race') ? 1 : 0
   return { gas, steer: Number(keys.has('right')) - Number(keys.has('left')), drift: keys.has('drift') }
 }
 
 function backToTrack() {
-  const { p, dir } = along(track, progress)
+  const { p, dir } = (state === 'explore' && ground.nearest(player.p)) || along(track, progress)
   Object.assign(player, { p, v: [0, 0], heading: Math.atan2(dir[0], dir[1]), steer: 0, slip: 0 })
   offTrack = 0
 }
@@ -205,9 +237,12 @@ function tick(dt: number) {
     if (countdown <= 0.2) setState('race')
     return
   }
-  if (state !== 'race' && state !== 'done') return
-  clock += state === 'race' ? dt : 0
-  const input = state === 'race' ? controls() : { gas: -0.4 * Math.sign(Math.max(0, speedOf(player) - 0.6)), steer: 0, drift: false }
+  const driving = state === 'race' || state === 'explore'
+  signals?.step(dt)
+  traffic?.step(dt, signals ?? undefined, state === 'menu' ? undefined : player.p)
+  if (!driving && state !== 'done') return
+  clock += driving ? dt : 0
+  const input = driving ? controls() : { gas: -0.4 * Math.sign(Math.max(0, speedOf(player) - 0.6)), steer: 0, drift: false }
   let hit = step(player, input, ground, dt)
 
   for (const c of cows) {
@@ -216,16 +251,16 @@ function tick(dt: number) {
     if (h > 1 && clock - c.mooed > 1.2) { c.mooed = clock; sound.moo() }
     hit = Math.max(hit, h)
   }
-  traffic?.step(dt)
-  for (const c of traffic?.cars ?? []) hit = Math.max(hit, pushOut(player, c.p, 2.1))
-  for (const p of barriers?.spots ?? []) hit = Math.max(hit, pushOut(player, p, 1.7))
-  for (const r of rivals) {
+  for (const c of traffic?.bumps(player.p) ?? []) hit = Math.max(hit, pushOut(player, c.p, c.r))
+  if (state !== 'explore') for (const p of barriers?.spots ?? []) hit = Math.max(hit, pushOut(player, p, 1.7))
+  if (state !== 'explore') for (const r of rivals) {
     const h = pushOut(player, r.p, 1.9)
     if (h > 0) { r.speed *= 0.9; hit = Math.max(hit, h) }
     driveRival(r, dt)
   }
   if (hit > 3) { sound.bump(hit); shake = Math.min(0.6, hit / 22) }
-  sound.drive(speedOf(player), Math.max(0, input.gas), state === 'race')
+  sound.drive(speedOf(player), Math.max(0, input.gas), driving)
+  if (state === 'explore') { explore(); return }
 
   const a = advance(track, progress, player.p)
   progress = a.s
@@ -279,7 +314,11 @@ function moveCamera(t: number, dt: number) {
   const f = forward(player.heading), v = speedOf(player)
   camAt.set(player.p[0] - f[0] * (6.6 + v * 0.07), 3.3 + v * 0.02, player.p[1] - f[1] * (6.6 + v * 0.07))
   look.set(player.p[0] + f[0] * 7, 1.3, player.p[1] + f[1] * 7)
-  if (!camReady) camera.position.copy(camAt); else camera.position.lerp(camAt, 1 - Math.exp(-dt * 7))
+  if (driverView) {
+    camAt.set(player.p[0] + f[0] * 1.5, 1.75, player.p[1] + f[1] * 1.5)
+    look.set(player.p[0] + f[0] * 12, 1.55, player.p[1] + f[1] * 12)
+  }
+  if (!camReady || driverView) camera.position.copy(camAt); else camera.position.lerp(camAt, 1 - Math.exp(-dt * 7))
   camReady = true
   shake *= Math.exp(-dt * 7)
   camera.position.y += Math.sin(t * 70) * shake * 0.3
@@ -311,49 +350,80 @@ function drawMinimap() {
   g.clearRect(0, 0, 320, 320)
   g.translate(160, 200); g.rotate(player.heading + Math.PI); g.scale(zoom, zoom); g.translate(-player.p[0], -player.p[1])
   g.drawImage(mapImage, -850, -850, 1700, 1700)
-  g.strokeStyle = '#ffd23f'; g.lineWidth = 6; g.lineJoin = 'round'
-  g.beginPath()
-  for (let s = progress; s <= Math.min(track.length, progress + 420); s += 8) { const { p } = along(track, s); g.lineTo(p[0], p[1]) }
-  g.stroke()
   const dot = (p: V2, r: number, color: string) => { g.fillStyle = color; g.strokeStyle = '#1d1b2a'; g.lineWidth = 2.5; g.beginPath(); g.arc(p[0], p[1], r, 0, 7); g.fill(); g.stroke() }
-  dot(along(track, track.length).p, 8, '#fff')
-  for (const r of rivals) dot(r.p, 6.5, '#e63946')
+  if (state === 'explore') { for (const s of street!.places) if (dist(s.p, player.p) < 170) dot(s.p, 5.5, found.has(s.text) ? '#8d87a0' : '#ffd23f') }
+  else {
+    g.strokeStyle = '#ffd23f'; g.lineWidth = 6; g.lineJoin = 'round'
+    g.beginPath()
+    for (let s = progress; s <= Math.min(track.length, progress + 420); s += 8) { const { p } = along(track, s); g.lineTo(p[0], p[1]) }
+    g.stroke()
+    dot(along(track, track.length).p, 8, '#fff')
+    for (const r of rivals) dot(r.p, 6.5, '#e63946')
+  }
   dot(player.p, 9, '#38c172')
 }
 
 const hud = { pos: $('pos').querySelector('strong')!, speed: $('speed').querySelector('strong')!, clock: $('clock'), hint: $('hint'), count: $('count') }
 const put = (el: Element, text: string) => { if (el.textContent !== text) el.textContent = text }
 function drawHud() {
-  put(hud.pos, String(1 + rivals.filter(r => r.s > progress + 1).length))
+  if (state !== 'explore') put(hud.pos, String(1 + rivals.filter(r => r.s > progress + 1).length))
   put(hud.speed, String(Math.round(Math.abs(speedOf(player)) * 3.6)))
-  put(hud.clock, format(clock))
+  const roam = state === 'explore'
+  put(hud.clock, roam ? ground.nearest(player.p)?.name || area!.name : format(clock))
+  if (roam) {
+    put(hud.pos, String(street!.places.filter(s => found.has(s.text)).length))
+    put($('postext'), `of ${street!.places.length} places`)
+    put(hud.count, '')
+    if (performance.now() > toastUntil) put(hud.hint, clock < 6 ? (coarse ? 'Drive around and find real places' : 'Find real places. C changes view, R resets') : '')
+    return
+  }
+  put($('postext'), 'of 4')
   const ahead = along(track, progress).dir, f = forward(player.heading)
   const backwards = speedOf(player) > 4 && ahead[0] * f[0] + ahead[1] * f[1] < -0.6
   put(hud.hint, offTrack > 0.8 ? (coarse ? 'Follow the yellow arrows' : 'Off the track. Press R to go back') : backwards ? 'Wrong way' : '')
   put(hud.count, state === 'count' ? String(Math.max(1, Math.ceil(countdown - 0.2))) : state === 'race' && clock < 0.7 ? 'GO' : '')
 }
 
-let last = performance.now(), pile = 0, frames = 0, slow = 0
+let last = performance.now(), pile = 0, frames = 0, slow = 0, count = 0, reach = 165, calm = 0, patience = 4
+const SHARPEST = renderer.getPixelRatio()
+const sharpen = (r: number) => { renderer.setPixelRatio(clamp(r, 0.75, SHARPEST)); resize() }
+sun.shadow.autoUpdate = false
 function frame(now: number) {
   requestAnimationFrame(frame)
+  // The menu only shows a slow fly-over, so go easy on the computer there, and more so while another window is in use.
+  if (state === 'menu' && now - last < (document.hasFocus() ? 30 : 190)) return
   const dt = Math.min(0.1, (now - last) / 1000), t = now / 1000
   last = now
   if (!area) return
   pile = Math.min(pile + dt, 0.1)
   while (pile >= 1 / 60) { tick(1 / 60); pile -= 1 / 60 }
   const showCars = state !== 'menu'
-  playerAuto.root.visible = showCars
+  playerAuto.root.visible = showCars && !(driverView && state !== 'done')
+  if (line) line.group.visible = state !== 'explore'
+  if (barriers) barriers.group.visible = state !== 'explore'
+  const eye: V2 = state === 'menu' ? [camera.position.x * 0.4, camera.position.z * 0.4] : player.p
+  world?.focus(eye, reach); street?.focus(eye); traffic?.focus(eye)
   pose(playerAuto, player.p, player.heading, speedOf(player), player.steer, player.slip, t, dt)
-  for (const r of rivals) { r.auto.root.visible = showCars; pose(r.auto, r.p, r.heading, r.speed, 0, 0, t, dt) }
+  for (const r of rivals) { r.auto.root.visible = showCars && state !== 'explore'; pose(r.auto, r.p, r.heading, r.speed, 0, 0, t, dt) }
   line?.showFrom(progress)
   moveCamera(t, dt)
   drawHud()
   if (showCars) drawMinimap()
+  sky.position.copy(camera.position)
+  // Shadows are redrawn every second frame. At 60 frames a second nobody can tell, and it halves their cost.
+  if (count++ % 2 === 0 || state === 'menu') sun.shadow.needsUpdate = true
   renderer.render(scene, camera)
-  // On slow machines, trade sharpness for smoothness.
-  if (dt > 1 / 40) slow++
+  // On slow machines, trade sharpness and nearby detail for smoothness.
+  if (dt > 1 / 40 && state !== 'menu') slow++
   if (++frames >= 90) {
-    if (slow > 45 && renderer.getPixelRatio() > 0.75) { renderer.setPixelRatio(Math.max(0.75, renderer.getPixelRatio() * 0.8)); resize() }
+    if (slow > 45) {
+      if (renderer.getPixelRatio() > 0.75) sharpen(renderer.getPixelRatio() * 0.8); else reach = Math.max(95, reach - 25)
+      if (calm < 0) patience = Math.min(40, patience * 2) // the last step up was too much, so wait longer next time
+      calm = 0
+    } else if (state !== 'menu' && slow < 4 && ++calm >= patience) {
+      // Running smoothly again: bring the detail back one step at a time.
+      if (reach < 165) { reach = Math.min(165, reach + 25); calm = -2 } else if (renderer.getPixelRatio() < SHARPEST) { sharpen(renderer.getPixelRatio() * 1.25); calm = -2 }
+    }
     frames = slow = 0
   }
 }
@@ -362,14 +432,17 @@ function frame(now: number) {
 const status = (text: string, bad = false) => { $('status').textContent = text; $('status').classList.toggle('bad', bad) }
 const go = $<HTMLButtonElement>('go')
 async function load(job: () => Promise<Area>, message: string, startSeed = 1) {
+  $<HTMLButtonElement>('roam').disabled = true
   go.disabled = true; go.textContent = 'Loading map'
   status(message)
   try {
     await useArea(await job(), startSeed)
     status(area!.name)
+    localStorage.setItem('gully:last', JSON.stringify({ name: area!.name, lat: area!.lat, lon: area!.lon }))
   } catch (e) {
     status(e instanceof Error && !(e instanceof TypeError) ? e.message : 'No connection to the map. Check your internet and try again.', true)
   }
+  $<HTMLButtonElement>('roam').disabled = !area
   go.disabled = !area; go.textContent = area ? 'Start race' : 'Pick a place first'
 }
 
@@ -386,6 +459,8 @@ $('near').addEventListener('click', () => {
   void load(async () => loadArea(await whereAmI()), 'Finding your streets. This can take 10 seconds.')
 })
 go.addEventListener('click', startRace)
+$('roam').addEventListener('click', startExplore)
+$('quit').addEventListener('click', () => setState('menu'))
 $('again').addEventListener('click', startRace)
 $('next').addEventListener('click', () => { target = null; useTrack(seed + 1); startRace() })
 $('move').addEventListener('click', () => { setState('menu'); $('place').focus() })
@@ -410,9 +485,15 @@ if (shared) {
   // The two built-in areas load from this site; everything else comes from OpenStreetMap.
   const builtIn = ({ '28.63040,77.37210': 'jiit62', '28.63150,77.21670': 'cp' } as Record<string, string>)[`${shared.place.lat.toFixed(5)},${shared.place.lon.toFixed(5)}`]
   void load(() => (builtIn ? loadBundled(builtIn) : loadArea(shared.place)), 'Loading the track', shared.seed)
-} else void load(() => loadBundled('jiit62'), 'Loading the map')
+} else {
+  // Open where the player left off.
+  let back: { name: string; lat: number; lon: number } | null = null
+  try { back = JSON.parse(localStorage.getItem('gully:last') ?? 'null') } catch { /* unreadable, so start fresh */ }
+  const home = !back || !Number.isFinite(back.lat) || !Number.isFinite(back.lon) || (Math.abs(back.lat - 28.6304) < 1e-4 && Math.abs(back.lon - 77.3721) < 1e-4)
+  void load(() => (home ? loadBundled('jiit62') : loadArea(back!).catch(() => loadBundled('jiit62'))), home ? 'Loading the map' : `Going back to ${back!.name}`)
+}
 requestAnimationFrame(frame)
 
 if (import.meta.env.DEV) Object.assign(window, {
-  gully: { renderer, player, rivals, get: () => ({ state, progress, clock, length: track?.length, cows: cows.length, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, lost: renderer.getContext().isContextLost(), ratio: renderer.getPixelRatio() }), run: (seconds: number) => { for (let i = 0; i < seconds * 60 && state !== 'done'; i++) tick(1 / 60) } },
+  gully: { renderer, player, rivals, signals: () => signals, area: () => area, get: () => ({ state, progress, clock, length: track?.length, found: found.size, places: street?.places.length, signals: signals?.list.length, fines, movers: traffic?.movers.length, buildings: area?.buildings.length, cows: cows.length, reach, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, lost: renderer.getContext().isContextLost(), ratio: renderer.getPixelRatio() }), run: (seconds: number) => { for (let i = 0; i < seconds * 60 && state !== 'done'; i++) tick(1 / 60) } },
 })

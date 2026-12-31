@@ -1,6 +1,6 @@
 import * as THREE from 'three'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { closestOnSegment, dist, rng, SegmentGrid, type V2 } from './geo'
+import { clamp, closestOnSegment, dist, rng, SegmentGrid, type V2 } from './geo'
+import { shape, shapePaint, type Kind } from './models'
 import type { Area, Road } from './osm'
 import { along, type Track } from './track'
 
@@ -41,6 +41,20 @@ class Boxes {
   }
 }
 
+/** Fills a shared shape with only the copies near the camera. Detailed models are costly, and far ones can't be seen. */
+function packNear<T extends { p: V2; heading: number; paint: number }>(mesh: THREE.InstancedMesh, list: T[], eye: V2, reach: number, lift?: (t: T) => number) {
+  let n = 0
+  for (const t of list) {
+    if (Math.abs(t.p[0] - eye[0]) > reach || Math.abs(t.p[1] - eye[1]) > reach) continue
+    mesh.setMatrixAt(n, PACK.makeRotationY(t.heading).setPosition(t.p[0], lift ? lift(t) : 0, t.p[1]))
+    mesh.setColorAt(n++, PACK_C.setHex(t.paint))
+  }
+  mesh.count = n
+  mesh.instanceMatrix.needsUpdate = true
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+}
+const PACK = new THREE.Matrix4(), PACK_C = new THREE.Color()
+
 const BIG = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary'])
 const left = (a: V2, b: V2): V2 => { const l = dist(a, b) || 1; return [(b[1] - a[1]) / l, -(b[0] - a[0]) / l] }
 
@@ -51,16 +65,6 @@ function* walk(r: Road, gap: number) {
   }
 }
 
-/** A small hatchback, front facing +z. */
-function carShape() {
-  const part = (w: number, h: number, d: number, y: number, z: number, shade: number) => {
-    const g = new THREE.BoxGeometry(w, h, d).toNonIndexed(); g.translate(0, y, z); g.deleteAttribute('uv')
-    g.setAttribute('color', new THREE.Float32BufferAttribute(new Array(g.getAttribute('position').count * 3).fill(shade), 3))
-    return g
-  }
-  return mergeGeometries([part(1.6, 0.6, 3.7, 0.62, 0, 1), part(1.4, 0.55, 1.9, 1.18, -0.25, 0.12), part(1.36, 0.06, 1.7, 1.48, -0.25, 1),
-    ...[-0.72, 0.72].flatMap(x => [-1.15, 1.15].map(z => part(0.2, 0.56, 0.56, 0.28, z, 0.03).translate(x, 0, 0)))])
-}
 const PAINTS = [0xf4f4f2, 0xf4f4f2, 0xd5d8da, 0x8d9296, 0x2b2d31, 0x9e2a2b, 0x274c77, 0xf2c230]
 
 export interface Parked { p: V2; heading: number }
@@ -89,7 +93,7 @@ function signBoards(area: Area, boxes: Boxes) {
   const g = canvas.getContext('2d')!, cw = 2048 / COLS, ch = 4096 / ROWS
   const pos: number[] = [], uv: number[] = [], used: V2[] = []
   const colours = ['#0b5394', '#a61c1c', '#1c6b3c', '#f1c232', '#5b2a86', '#d9581b']
-  const seen = new Set<string>()
+  const seen = new Set<string>(), places: { p: V2; text: string }[] = []
   let n = 0
   for (const s of area.signs) {
     if (n >= COLS * ROWS) break
@@ -104,7 +108,7 @@ function signBoards(area: Area, boxes: Boxes) {
     let blocked = false
     for (const it of roads.near(p)) if (dist(p, closestOnSegment(p, it.a, it.b)) < it.data + 1) { blocked = true; break }
     if (blocked) continue
-    seen.add(id); used.push(p)
+    seen.add(id); used.push(p); places.push({ p, text })
     const c = n % COLS, r = Math.floor(n / COLS), bg = colours[n % colours.length]
     g.fillStyle = bg; g.fillRect(c * cw, r * ch, cw, ch)
     g.fillStyle = bg === '#f1c232' ? '#1d1b2a' : '#fff'
@@ -125,7 +129,7 @@ function signBoards(area: Area, boxes: Boxes) {
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
   const map = new THREE.CanvasTexture(canvas); map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 8
-  return new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map, side: THREE.DoubleSide }))
+  return { mesh: new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map, side: THREE.DoubleSide })), places }
 }
 
 export function buildStreet(area: Area, parked: Parked[]) {
@@ -179,53 +183,182 @@ export function buildStreet(area: Area, parked: Parked[]) {
     for (let d = 14; d < l; d += 28) boxes.post([a[0] + ((b[0] - a[0]) * d) / l, a[1] + ((b[1] - a[1]) * d) / l], 1.7, 0, 9.5, hex(0xa8a49a))
   }
 
-  group.add(signBoards(area, boxes), ...boxes.meshes())
+  const { mesh, places } = signBoards(area, boxes)
+  group.add(mesh, ...boxes.meshes())
 
-  const cars = new THREE.InstancedMesh(carShape(), new THREE.MeshLambertMaterial({ vertexColors: true }), Math.max(1, parked.length))
-  cars.count = parked.length
-  const m = new THREE.Matrix4(), c = new THREE.Color()
-  parked.forEach((k, i) => { cars.setMatrixAt(i, m.makeRotationY(k.heading).setPosition(k.p[0], 0, k.p[1])); cars.setColorAt(i, c.setHex(PAINTS[Math.floor(rand() * PAINTS.length)])) })
+  const cars = new THREE.InstancedMesh(shape('car'), shapePaint(), Math.max(1, parked.length))
+  const list = parked.map(k => ({ ...k, paint: PAINTS[Math.floor(rand() * PAINTS.length)] }))
   cars.castShadow = cars.receiveShadow = true
+  cars.frustumCulled = false
+  let last: V2 = [1e9, 0]
+  const focus = (eye: V2) => { if (dist(eye, last) > 8) { last = [...eye]; packNear(cars, list, eye, 170) } }
   group.add(cars)
-  return group
+  return { group, places, focus }
 }
 
-/** Moving traffic, keeping left. */
-export class Traffic {
-  mesh: THREE.InstancedMesh
-  cars: { p: V2; road: Road; i: number; d: number; dir: 1 | -1; speed: number }[] = []
-  private m = new THREE.Matrix4()
+export type Light = 'green' | 'amber' | 'red'
+const CYCLE = 30
+interface Signal { p: V2; dir: V2; ns: boolean }
+
+/** Working traffic lights. Roads that cross get opposite colours. */
+export class Signals {
+  group = new THREE.Group()
+  list: Signal[] = []
+  private lamps: { mesh: THREE.InstancedMesh; light: Light }[] = []
+  private shown = ''
+  private time = 0
   constructor(area: Area) {
-    const rand = rng(area.roads.length + 29)
-    const roads = area.roads.filter(r => BIG.has(r.kind) && r.pts.some(p => Math.hypot(...p) < 700))
-    const spots = roads.flatMap(r => r.pts.slice(1).map((_, i) => ({ r, i, l: dist(r.pts[i], r.pts[i + 1]) })))
-    const total = spots.reduce((s, x) => s + x.l, 0), count = Math.min(140, Math.floor(total / 90))
-    for (let k = 0; k < count; k++) {
-      let at = rand() * total
-      const s = spots.find(x => (at -= x.l) <= 0) ?? spots[0]
-      this.cars.push({ p: [0, 0], road: s.r, i: s.i, d: rand() * s.l, dir: s.r.oneway || rand() < 0.5 ? 1 : -1, speed: 7 + rand() * 5 })
+    const big = area.roads.filter(r => BIG.has(r.kind)), boxes = new Boxes(), heads: { p: V2; angle: number; ns: boolean }[] = []
+    const paved = new SegmentGrid<number>()
+    for (const r of area.roads) if (r.drivable) for (let i = 1; i < r.pts.length; i++) paved.add(r.pts[i - 1], r.pts[i], r.width / 2 + 0.4)
+    let spots = area.signals
+    if (!spots.length) {
+      // Nobody mapped any here, so put them where big roads meet.
+      const uses = new Map<number, { p: V2; n: number }>()
+      for (const r of big) if (r.width >= 9) r.nodes.forEach((id, i) => { const u = uses.get(id) ?? { p: r.pts[i], n: 0 }; u.n += i && i < r.nodes.length - 1 ? 2 : 1; uses.set(id, u) })
+      spots = [...uses.values()].filter(u => u.n >= 3).map(u => u.p)
     }
-    this.mesh = new THREE.InstancedMesh(carShape(), new THREE.MeshLambertMaterial({ vertexColors: true }), Math.max(1, count))
-    this.mesh.count = count; this.mesh.castShadow = true; this.mesh.frustumCulled = false
-    const c = new THREE.Color()
-    for (let k = 0; k < count; k++) this.mesh.setColorAt(k, c.setHex(PAINTS[Math.floor(rand() * PAINTS.length)]))
+    for (const p of spots) {
+      if (Math.hypot(...p) > 780) continue
+      for (const r of big) {
+        const i = r.pts.findIndex(q => dist(q, p) < 1)
+        if (i < 0) continue
+        for (const way of r.oneway ? [1] : [1, -1]) {
+          const from = r.pts[i - way]
+          if (!from) continue
+          const l = dist(from, p), dir: V2 = [(p[0] - from[0]) / l, (p[1] - from[1]) / l]
+          if (!l || this.list.some(s => dist(s.p, p) < 14 && s.dir[0] * dir[0] + s.dir[1] * dir[1] > 0.7)) continue
+          const ns = Math.abs(dir[1]) > Math.abs(dir[0]), side: V2 = [dir[1], -dir[0]], w = r.width / 2 + 0.9
+          this.list.push({ p, dir, ns })
+          // Step back from the junction until the pole is off the road.
+          let base: V2 = [0, 0]
+          for (let back = 3; back < 22; back += 1.5) {
+            base = [p[0] + side[0] * w - dir[0] * back, p[1] + side[1] * w - dir[1] * back]
+            let clear = true
+            for (const it of paved.near(base)) if (dist(base, closestOnSegment(base, it.a, it.b)) < it.data) { clear = false; break }
+            if (clear) break
+          }
+          const arm: V2 = [base[0] - side[0] * Math.min(4.5, r.width * 0.5), base[1] - side[1] * Math.min(4.5, r.width * 0.5)]
+          for (let k = 0; k < 6; k++) boxes.post(base, 0.18, k, k + 1, hex(k % 2 ? 0xf2c230 : 0x26262a))
+          boxes.beam(base, arm, 0.14, 5.85, 6, hex(0x26262a))
+          for (const h of [arm, base]) {
+            const y = h === arm ? 5.0 : 2.6
+            boxes.beam([h[0] - side[0] * 0.22, h[1] - side[1] * 0.22], [h[0] + side[0] * 0.22, h[1] + side[1] * 0.22], 0.26, y - 0.65, y + 0.65, hex(0x17171a))
+            heads.push({ p: [h[0] - dir[0] * 0.16, h[1] - dir[1] * 0.16], angle: y, ns })
+          }
+        }
+      }
+    }
+    this.group.add(...boxes.meshes())
+    const m = new THREE.Matrix4()
+    for (const light of ['red', 'amber', 'green'] as Light[]) {
+      const mesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.16, 10, 8), new THREE.MeshBasicMaterial(), Math.max(1, heads.length))
+      mesh.count = heads.length
+      heads.forEach((h, i) => mesh.setMatrixAt(i, m.makeTranslation(h.p[0], h.angle + (light === 'red' ? 0.42 : light === 'green' ? -0.42 : 0), h.p[1])))
+      mesh.userData.ns = heads.map(h => h.ns)
+      this.lamps.push({ mesh, light }); this.group.add(mesh)
+    }
     this.step(0)
   }
+  light(ns: boolean): Light {
+    const t = (this.time + (ns ? 0 : CYCLE / 2)) % CYCLE
+    return t < CYCLE / 2 - 3 ? 'green' : t < CYCLE / 2 - 1 ? 'amber' : 'red'
+  }
   step(dt: number) {
-    this.cars.forEach((c, k) => {
-      const pts = c.road.pts
-      c.d += c.speed * c.dir * dt
-      let l = dist(pts[c.i], pts[c.i + 1])
-      while (c.d > l || c.d < 0) {
-        if (c.d > l) { c.d -= l; c.i++; if (c.i > pts.length - 2) c.i = 0 } else { c.i--; if (c.i < 0) c.i = pts.length - 2; c.d += dist(pts[c.i], pts[c.i + 1]) }
-        l = dist(pts[c.i], pts[c.i + 1])
-        if (!l) { c.d = 0; break }
+    this.time += dt
+    const now = this.light(true) + this.light(false)
+    if (now === this.shown) return
+    this.shown = now
+    const c = new THREE.Color(), on = { red: 0xff2a1f, amber: 0xffb020, green: 0x2bff7a }, off = { red: 0x3a0f0d, amber: 0x3a2a0d, green: 0x0d3a1c }
+    for (const { mesh, light } of this.lamps) {
+      (mesh.userData.ns as boolean[]).forEach((ns, i) => mesh.setColorAt(i, c.setHex(this.light(ns) === light ? on[light] : off[light])))
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+    }
+  }
+  /** True when a red light is just ahead of something driving in this direction. */
+  stops(p: V2, dir: V2, reach = 13) {
+    for (const s of this.list) {
+      const dx = s.p[0] - p[0], dz = s.p[1] - p[1]
+      if (Math.abs(dx) > reach + 6 || Math.abs(dz) > reach + 6 || s.dir[0] * dir[0] + s.dir[1] * dir[1] < 0.7) continue
+      const ahead = dx * dir[0] + dz * dir[1]
+      if (ahead > 4 && ahead < reach && Math.abs(dx * dir[1] - dz * dir[0]) < 7 && this.light(s.ns) !== 'green') return true
+    }
+    return false
+  }
+}
+
+interface Mover { p: V2; road: Road; i: number; d: number; dir: 1 | -1; speed: number; kind: Kind; side: number; heading: number; pace: number; paint: number }
+const SHIRTS = [0xc0392b, 0x2f6fb0, 0xe9e4da, 0xd9a441, 0x3f7d58, 0x8c4a7a, 0x39424e, 0xe07a5f]
+
+/** Moving traffic, keeping left, and people walking at the roadside. */
+export class Traffic {
+  group = new THREE.Group()
+  movers: Mover[] = []
+  private sets: { mesh: THREE.InstancedMesh; list: Mover[] }[] = []
+  constructor(area: Area) {
+    const rand = rng(area.roads.length + 29)
+    const spread = (kinds: Set<string>, gap: number, most: number, make: (r: Road) => { kind: Kind; speed: number; side: number }) => {
+      const spots = area.roads.filter(r => kinds.has(r.kind) && r.pts.some(p => Math.hypot(...p) < 700)).flatMap(r => r.pts.slice(1).map((_, i) => ({ r, i, l: dist(r.pts[i], r.pts[i + 1]) }))).filter(s => s.l > 0)
+      const total = spots.reduce((s, x) => s + x.l, 0)
+      for (let k = 0; k < Math.min(most, Math.floor(total / gap)); k++) {
+        let at = rand() * total
+        const s = spots.find(x => (at -= x.l) <= 0) ?? spots[0]
+        this.movers.push({ p: [0, 0], road: s.r, i: s.i, d: rand() * s.l, dir: (s.r.oneway && kinds === BIG) || rand() < 0.5 ? 1 : -1, heading: 0, pace: 1, paint: 0xffffff, ...make(s.r) })
       }
-      const a = pts[c.i], b = pts[c.i + 1], s = left(a, b), off = c.road.width * 0.27 * c.dir, t = c.d / (l || 1)
-      c.p = [a[0] + (b[0] - a[0]) * t + s[0] * off, a[1] + (b[1] - a[1]) * t + s[1] * off]
-      this.mesh.setMatrixAt(k, this.m.makeRotationY(Math.atan2((b[0] - a[0]) * c.dir, (b[1] - a[1]) * c.dir)).setPosition(c.p[0], 0, c.p[1]))
+    }
+    spread(BIG, 60, 220, r => {
+      const x = rand(), kind: Kind = x < 0.48 ? 'car' : x < 0.68 ? 'auto' : x < 0.94 || r.width < 10 ? 'bike' : 'bus'
+      return { kind, speed: 6.5 + rand() * 5, side: r.width * (kind === 'bike' ? 0.38 : 0.27) }
     })
-    this.mesh.instanceMatrix.needsUpdate = true
+    spread(new Set(['residential', 'tertiary', 'secondary', 'living_street', 'unclassified', 'service']), 45, 260, r => ({ kind: 'person', speed: 0.7 + rand() * 0.8, side: r.width / 2 + 0.5 + rand() * 0.7 }))
+    for (const kind of ['car', 'auto', 'bike', 'bus', 'person'] as Kind[]) {
+      const list = this.movers.filter(v => v.kind === kind)
+      if (!list.length) continue
+      const mesh = new THREE.InstancedMesh(shape(kind), shapePaint(), list.length)
+      const pick = kind === 'car' ? PAINTS : kind === 'bus' ? [0x2f7d4f, 0xb5312a, 0x2f6fb0] : kind === 'auto' ? [0xffffff] : SHIRTS
+      for (const v of list) v.paint = pick[Math.floor(rand() * pick.length)]
+      mesh.castShadow = true; mesh.frustumCulled = false
+      this.group.add(mesh); this.sets.push({ mesh, list })
+    }
+    this.step(0)
+  }
+  /** Circles that the player can bump into. A bus needs two. */
+  *bumps(near: V2): Generator<{ p: V2; r: number }> {
+    for (const v of this.movers) {
+      if (Math.abs(v.p[0] - near[0]) > 9 || Math.abs(v.p[1] - near[1]) > 9) continue
+      const r = v.kind === 'person' ? 1.2 : v.kind === 'bike' ? 1.5 : 2.1
+      if (v.kind === 'bus') for (const k of [-3.2, 0, 3.2]) yield { p: [v.p[0] + Math.sin(v.heading) * k, v.p[1] + Math.cos(v.heading) * k], r: 2.4 }
+      else yield { p: v.p, r }
+    }
+  }
+  step(dt: number, signals?: Signals, player?: V2) {
+    const cars = this.movers.filter(v => v.kind !== 'person')
+    for (const { list } of this.sets) {
+      list.forEach(c => {
+        const pts = c.road.pts
+        let go = 1
+        if (c.kind !== 'person' && dt) {
+          const f: V2 = [Math.sin(c.heading), Math.cos(c.heading)], gap = c.kind === 'bus' ? 10 : 6.5
+          const blocks = (p: V2) => { const dx = p[0] - c.p[0], dz = p[1] - c.p[1], a = dx * f[0] + dz * f[1]; return a > 0.5 && a < gap && Math.abs(dx * f[1] - dz * f[0]) < 1.5 }
+          if (signals?.stops(c.p, f) || (player && blocks(player))) go = 0
+          else for (const o of cars) if (o !== c && Math.abs(o.p[0] - c.p[0]) < 11 && Math.abs(o.p[1] - c.p[1]) < 11 && Math.cos(o.heading - c.heading) > 0.7 && blocks(o.p)) { go = o.pace; break }
+          c.pace += clamp(go - c.pace, -3 * dt, 0.8 * dt)
+        }
+        c.d += c.speed * c.pace * c.dir * dt
+        let l = dist(pts[c.i], pts[c.i + 1])
+        while (c.d > l || c.d < 0) {
+          if (c.d > l) { c.d -= l; c.i++; if (c.i > pts.length - 2) c.i = 0 } else { c.i--; if (c.i < 0) c.i = pts.length - 2; c.d += dist(pts[c.i], pts[c.i + 1]) }
+          l = dist(pts[c.i], pts[c.i + 1])
+          if (!l) { c.d = 0; break }
+        }
+        const a = pts[c.i], b = pts[c.i + 1], s = left(a, b), off = c.side * c.dir, t = c.d / (l || 1)
+        c.p = [a[0] + (b[0] - a[0]) * t + s[0] * off, a[1] + (b[1] - a[1]) * t + s[1] * off]
+        c.heading = Math.atan2((b[0] - a[0]) * c.dir, (b[1] - a[1]) * c.dir)
+      })
+    }
+  }
+  focus(eye: V2) {
+    for (const { mesh, list } of this.sets) packNear(mesh, list, eye, list[0].kind === 'person' ? 90 : 240, v => (v.kind === 'person' ? Math.abs(Math.sin(v.d * 4)) * 0.04 : 0))
   }
 }
 

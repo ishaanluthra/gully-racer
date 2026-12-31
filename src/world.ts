@@ -1,12 +1,12 @@
 import * as THREE from 'three'
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { dist, rng, type V2 } from './geo'
-import type { Area, Building } from './osm'
+import { buildings, type Lod } from './facade'
+import { leafCards, leafTexture } from './models'
+import type { Area } from './osm'
 import type { Photo } from './photo'
 import { along, type Track } from './track'
 
 export const SKY = 0xc9d3d6
-const WALLS = [0xf2b8a0, 0xf4d58d, 0xa9d6c5, 0xe8a598, 0xbcd4e6, 0xf3e3c3, 0xd9b8d4, 0xc8d6a0, 0xe9c46a, 0xf0ddd0]
 
 /** Fine speckle, so that the ground still has texture up close, where the photo runs out of detail. */
 function grain(mat: THREE.MeshLambertMaterial) {
@@ -79,97 +79,6 @@ function photoGround(photo: Photo, order: number) {
   return m
 }
 
-type Face = 'plain' | 'balcony' | 'glass'
-
-/** One storey of one bay. Repeats across the wall. */
-function windowTexture(face: Face) {
-  const c = document.createElement('canvas')
-  c.width = c.height = 128
-  const g = c.getContext('2d')!
-  const r = (col: string, x: number, y: number, w: number, h: number) => { g.fillStyle = col; g.fillRect(x, y, w, h) }
-  r('#fff', 0, 0, 128, 128)
-  if (face === 'glass') {
-    r('#5f7f92', 0, 14, 128, 96); r('#7fa0b2', 0, 14, 60, 50); r('#4d6b7d', 66, 62, 62, 48)
-    for (const x of [0, 62, 124]) r('#d9dde0', x, 14, 4, 96)
-  } else if (face === 'balcony') {
-    r('#a89f92', 14, 18, 100, 92); r('#3c4654', 26, 26, 34, 84); r('#566577', 66, 26, 36, 52)
-    r('#ddd5c8', 6, 104, 116, 12); r('#5a4a42', 8, 74, 112, 4)
-    for (let x = 10; x < 120; x += 9) r('#5a4a42', x, 76, 3, 30)
-  } else {
-    r('#e2dbcf', 0, 118, 128, 10); r('#cfc6b8', 24, 24, 72, 66); r('#434e5e', 30, 30, 60, 54); r('#6d7f95', 30, 30, 28, 54)
-    r('#c9bfb0', 57, 30, 4, 54); r('#b3a898', 20, 88, 80, 7); r('#f3f3f0', 100, 60, 24, 18); r('#8b8f92', 103, 63, 12, 12)
-  }
-  const t = new THREE.CanvasTexture(c)
-  t.wrapS = t.wrapT = THREE.RepeatWrapping
-  t.colorSpace = THREE.SRGBColorSpace
-  t.anisotropy = 4
-  return t
-}
-
-/** Average roof colour in the photo, lifted towards plaster, as a guess for the walls. */
-function wallColour(ring: V2[], photo: Photo, out: THREE.Color) {
-  let r = 0, g = 0, b = 0, n = 0
-  const mid: V2 = [ring.reduce((s, p) => s + p[0], 0) / ring.length, ring.reduce((s, p) => s + p[1], 0) / ring.length]
-  for (const p of ring) for (const t of [0.35, 0.7]) {
-    const c = photo.colour([mid[0] + (p[0] - mid[0]) * t, mid[1] + (p[1] - mid[1]) * t])
-    r += c[0]; g += c[1]; b += c[2]; n++
-  }
-  out.setRGB(r / n / 255, g / n / 255, b / n / 255, THREE.SRGBColorSpace)
-  return out.lerp(new THREE.Color(0xe6dccb), 0.45)
-}
-
-function buildings(area: Area, photo: Photo | null) {
-  const paint = Object.fromEntries((['plain', 'balcony', 'glass'] as Face[]).map(f => [f, new THREE.MeshLambertMaterial({ map: windowTexture(f), vertexColors: true, side: THREE.DoubleSide })]))
-  // The map has no photos of walls, so the face is a guess: flats get balconies, some tall blocks get glass.
-  const faceOf = (b: Building): Face => (b.height > 24 ? (b.seed % 3 ? 'balcony' : 'glass') : b.height > 9 ? (b.seed % 2 ? 'balcony' : 'plain') : 'plain')
-  const blocks = new Map<string, Building[]>()
-  for (const b of area.buildings) {
-    const key = `${Math.floor(b.ring[0][0] / 260)},${Math.floor(b.ring[0][1] / 260)},${faceOf(b)}`, list = blocks.get(key)
-    if (list) list.push(b); else blocks.set(key, [b])
-  }
-  const roofPaint = new THREE.MeshLambertMaterial({ vertexColors: true, map: photo ? photoTexture(photo) : null })
-  return [...blocks.values()].flatMap(list => buildingBlock(list, photo, paint[faceOf(list[0])], roofPaint))
-}
-
-function buildingBlock(list: Building[], photo: Photo | null, wallPaint: THREE.Material, roofPaint: THREE.Material) {
-  const pos: number[] = [], nor: number[] = [], uv: number[] = [], col: number[] = []
-  const rpos: number[] = [], rcol: number[] = [], ruv: number[] = []
-  const color = new THREE.Color()
-  for (const b of list) {
-    const r = rng(b.seed)
-    color.setHex(WALLS[Math.floor(r() * WALLS.length)]).multiplyScalar(0.88 + r() * 0.14)
-    if (photo) wallColour(b.ring, photo, color).lerp(new THREE.Color(WALLS[b.seed % WALLS.length]), 0.35)
-    const floors = Math.max(1, Math.round(b.height / 3.2)), h = b.height
-    b.ring.forEach((a, i) => {
-      const c = b.ring[(i + 1) % b.ring.length], l = dist(a, c)
-      if (l < 0.05) return
-      const nx = (c[1] - a[1]) / l, nz = -(c[0] - a[0]) / l, u = Math.max(l > 2 ? 1 : 0, Math.round(l / 3.4))
-      // Rings run so that this order faces outwards.
-      for (const [p, y, s, t] of [[a, 0, 0, 0], [a, h, 0, floors], [c, h, u, floors], [a, 0, 0, 0], [c, h, u, floors], [c, 0, u, 0]] as [V2, number, number, number][]) {
-        pos.push(p[0], y, p[1]); nor.push(nx, 0, nz); uv.push(s, t); col.push(color.r, color.g, color.b)
-      }
-    })
-    const roof = new Flat()
-    roof.polygon(b.ring)
-    for (let i = 0; i < roof.pos.length; i += 3) {
-      rpos.push(roof.pos[i], h, roof.pos[i + 2])
-      if (photo) { rcol.push(1, 1, 1); ruv.push(...photo.uv([roof.pos[i], roof.pos[i + 2]])) } else rcol.push(color.r * 0.8, color.g * 0.78, color.b * 0.76)
-    }
-  }
-  const attr = (a: number[], n: number) => new THREE.Float32BufferAttribute(a, n)
-  const wall = new THREE.BufferGeometry()
-  wall.setAttribute('position', attr(pos, 3)); wall.setAttribute('normal', attr(nor, 3))
-  wall.setAttribute('uv', attr(uv, 2)); wall.setAttribute('color', attr(col, 3))
-  const roof = new THREE.BufferGeometry()
-  roof.setAttribute('position', attr(rpos, 3)); roof.setAttribute('color', attr(rcol, 3))
-  roof.setAttribute('normal', attr(rpos.map((_, i) => (i % 3 === 1 ? 1 : 0)), 3))
-  if (photo) roof.setAttribute('uv', attr(ruv, 2))
-  const walls = new THREE.Mesh(wall, wallPaint)
-  const roofs = new THREE.Mesh(roof, roofPaint)
-  for (const m of [walls, roofs]) { m.castShadow = m.receiveShadow = true }
-  return [walls, roofs]
-}
-
 /** Plants a tree wherever the photo shows dark green, which is how canopy looks from above. */
 function photoTrees(area: Area, photo: Photo) {
   const rand = rng(area.buildings.length + 5), gap = 6.5, reach = 780
@@ -190,7 +99,7 @@ function photoTrees(area: Area, photo: Photo) {
     const p: V2 = [x + rand() * gap, z + rand() * gap]
     const [r, g, b] = photo.colour(p)
     if (g < r * 1.03 || g < b * 1.12 || r + g + b > 300 || taken.has(cell(p))) continue
-    const key = `${Math.floor(p[0] / 160)},${Math.floor(p[1] / 160)}`, list = blocks.get(key)
+    const key = `${Math.floor(p[0] / 110)},${Math.floor(p[1] / 110)}`, list = blocks.get(key)
     const tree = { p, c: [r, g, b] }
     if (list) list.push(tree); else blocks.set(key, [tree])
   }
@@ -200,20 +109,27 @@ function photoTrees(area: Area, photo: Photo) {
     at.setXYZ(i, at.getX(i) * k, at.getY(i) * k * 0.85, at.getZ(i) * k)
   }
   leafShape.computeVertexNormals()
-  const trunkShape = new THREE.CylinderGeometry(0.16, 0.26, 3.4, 5, 1, true)
+  const trunkShape = new THREE.CylinderGeometry(0.13, 0.26, 4, 7, 1, true), cards = leafCards()
+  const cardPaint = new THREE.MeshLambertMaterial({ map: leafTexture(), alphaTest: 0.4, side: THREE.DoubleSide })
   const leafPaint = new THREE.MeshLambertMaterial(), trunkPaint = new THREE.MeshLambertMaterial({ color: 0x5d4a3a })
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), c = new THREE.Color(), up = new THREE.Vector3(0, 1, 0)
-  return [...blocks.values()].flatMap(list => {
+  return [...blocks].map(([key, list]): Lod => {
     const leaf = new THREE.InstancedMesh(leafShape, leafPaint, list.length), trunk = new THREE.InstancedMesh(trunkShape, trunkPaint, list.length)
     list.forEach((t, i) => {
       const s = 2.5 + rand() * 1.7
       q.setFromAxisAngle(up, rand() * 6)
       leaf.setMatrixAt(i, m.compose(new THREE.Vector3(t.p[0], 3 + s * 0.75, t.p[1]), q, new THREE.Vector3(s, s, s)))
-      trunk.setMatrixAt(i, m.compose(new THREE.Vector3(t.p[0], 1.7, t.p[1]), q, new THREE.Vector3(1, 1, 1)))
+      trunk.setMatrixAt(i, m.compose(new THREE.Vector3(t.p[0], 2, t.p[1]), q, new THREE.Vector3(1, 1, 1)))
       leaf.setColorAt(i, c.setRGB(t.c[0] / 255, t.c[1] / 255, t.c[2] / 255, THREE.SRGBColorSpace).multiplyScalar(1.7))
     })
     leaf.castShadow = leaf.receiveShadow = true
-    return [leaf, trunk]
+    const leaves = new THREE.InstancedMesh(cards, cardPaint, list.length)
+    leaves.instanceMatrix = leaf.instanceMatrix; leaves.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(list.length * 3), 3)
+    for (let i = 0; i < list.length; i++) { leaf.getColorAt(i, c); leaves.setColorAt(i, c.multiplyScalar(1.9)) }
+    leaves.castShadow = true; trunk.castShadow = true
+    const near = new THREE.Group(), far = new THREE.Group(), [bx, bz] = key.split(',').map(Number)
+    near.add(leaves, trunk); far.add(leaf)
+    return { at: [(bx + 0.5) * 110, (bz + 0.5) * 110], near, far }
   })
 }
 
@@ -295,8 +211,15 @@ export function buildWorld(area: Area, photo: Photo | null, far: Photo | null) {
   if (far) world.add(photoGround(far, 1))
   if (photo) world.add(photoGround(photo, 2))
   else world.add(green.mesh(0x9db56a, 1), water.mesh(0x5f9ea8, 2), path.mesh(0xcdb092, 3))
-  world.add(edge.mesh(0x8b8578, 4), kerb.mesh(0xf2efe6, 5), road.mesh(0x55565a, 6), line.mesh(0xe9e6dc, 7), ...buildings(area, photo), ...(photo ? photoTrees(area, photo) : trees(area)))
-  return world
+  const roofMap = photo ? photoTexture(photo) : null
+  const { meshes, lods } = buildings(area, photo, roofMap)
+  if (photo) lods.push(...photoTrees(area, photo)); else world.add(...trees(area))
+  for (const l of lods) { world.add(l.near); if (l.far) world.add(l.far) }
+  world.add(edge.mesh(0x8b8578, 4), kerb.mesh(0xf2efe6, 5), road.mesh(0x55565a, 6), line.mesh(0xe9e6dc, 7), ...meshes)
+  /** Shows doors, balconies and real leaves nearby, and simple shapes further off. */
+  const focus = (p: V2, reach: number) => { for (const l of lods) { const near = dist(l.at, p) < (l.far ? reach * 0.6 : reach); l.near.visible = near; if (l.far) l.far.visible = !near } }
+  focus([0, 0], 230)
+  return { group: world, focus }
 }
 
 export function trackLine(track: Track) {
@@ -329,70 +252,24 @@ export function trackLine(track: Track) {
   return { group, showFrom }
 }
 
-const box = (w: number, h: number, d: number, color: number, x = 0, y = 0, z = 0) => {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color }))
-  m.position.set(x, y, z)
-  return m
-}
 
-const PAINT = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })
-
-/** Joins the solid parts of a model into one mesh, so each model costs one draw call instead of twenty. */
-function fuse(g: THREE.Group) {
-  g.updateMatrixWorld(true)
-  const home = g.matrixWorld.clone().invert(), parts: THREE.BufferGeometry[] = []
-  g.traverse(o => {
-    if (!(o instanceof THREE.Mesh)) return
-    const geo = (o.geometry as THREE.BufferGeometry).toNonIndexed().applyMatrix4(home.clone().multiply(o.matrixWorld))
-    const c = (o.material as THREE.MeshLambertMaterial).color, n = geo.getAttribute('position').count
-    geo.deleteAttribute('uv')
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(Array.from({ length: n }, () => [c.r, c.g, c.b]).flat(), 3))
-    parts.push(geo)
-    o.geometry.dispose()
-  })
-  g.clear()
-  const mesh = new THREE.Mesh(mergeGeometries(parts), PAINT.clone())
-  mesh.castShadow = true
-  g.add(mesh)
-}
-
-export interface Auto { root: THREE.Group; body: THREE.Group; front: THREE.Group; wheels: THREE.Object3D[] }
-
-/** An autorickshaw, front facing +z. */
-export function makeAuto(base: number, hood: number): Auto {
-  const root = new THREE.Group(), body = new THREE.Group(), front = new THREE.Group(), wheels: THREE.Object3D[] = []
-  root.add(body, front)
-  body.add(box(1.5, 0.55, 1.7, base, 0, 0.72, -0.45), box(1.1, 0.35, 0.8, base, 0, 0.62, 0.65))
-  const nose = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.58, 0.95, 10, 1, false, -Math.PI / 2, Math.PI), new THREE.MeshLambertMaterial({ color: base, side: THREE.DoubleSide }))
-  nose.position.set(0, 0.95, 0.95); body.add(nose)
-  body.add(box(1.5, 0.12, 2.1, hood, 0, 2.02, -0.25), box(1.5, 0.95, 0.1, hood, 0, 1.52, -1.3))
-  body.add(box(1.36, 0.16, 0.6, hood, 0, 1.9, 0.72))
-  for (const x of [-0.7, 0.7]) body.add(box(0.07, 1.0, 0.07, 0x2b2b33, x, 1.5, 0.75), box(0.08, 0.5, 1.0, hood, x, 1.78, -0.8))
-  const glass = box(1.2, 0.72, 0.05, 0xbfe3ee, 0, 1.52, 0.98); glass.rotation.x = -0.14; body.add(glass)
-  body.add(box(1.2, 0.5, 0.18, 0x3a3340, 0, 1.2, -0.85), box(0.46, 0.55, 0.3, 0xc8553d, 0, 1.28, 0.2))
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 10, 8), new THREE.MeshLambertMaterial({ color: 0x8d5a3b })); head.position.set(0, 1.7, 0.2); body.add(head)
-  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), new THREE.MeshBasicMaterial({ color: 0xfff3c4 })); lamp.position.set(0, 1.0, 1.5); body.add(lamp)
-  body.add(box(0.2, 0.12, 0.05, 0xff3b3b, -0.55, 0.85, -1.32), box(0.2, 0.12, 0.05, 0xff3b3b, 0.55, 0.85, -1.32), box(0.55, 0.16, 0.04, 0xffffff, 0, 0.62, -1.32))
-  const tyre = new THREE.CylinderGeometry(0.3, 0.3, 0.18, 12); tyre.rotateZ(Math.PI / 2)
-  const wheel = (x: number, z: number, to: THREE.Group) => {
-    const m = new THREE.Mesh(tyre, new THREE.MeshLambertMaterial({ color: 0x24222b })); m.position.set(x, 0.3, z)
-    m.add(box(0.2, 0.34, 0.07, 0xb8b8c0)); to.add(m); wheels.push(m)
-  }
-  wheel(-0.68, -0.85, root); wheel(0.68, -0.85, root); wheel(0, 0, front)
-  front.position.z = 1.2
-  fuse(body)
-  root.traverse(o => { o.castShadow = true })
-  return { root, body, front, wheels }
-}
-
-export function makeCow(patch: number) {
-  const cow = new THREE.Group(), hide = 0xf1ebe0
-  cow.add(box(0.75, 0.75, 1.6, hide, 0, 1.05, 0), box(0.77, 0.45, 0.55, patch, 0, 1.18, -0.25), box(0.45, 0.45, 0.6, hide, 0, 1.45, 1.05),
-    box(0.34, 0.24, 0.2, 0xd99a94, 0, 1.36, 1.42), box(0.3, 0.3, 0.42, hide, 0, 1.55, 0.05), box(0.08, 0.7, 0.08, hide, 0, 0.95, -0.85))
-  for (const x of [-0.25, 0.25]) {
-    for (const z of [-0.6, 0.6]) cow.add(box(0.17, 0.72, 0.17, hide, x, 0.36, z))
-    cow.add(box(0.07, 0.26, 0.07, 0x5b4a3a, x * 0.75, 1.8, 0.95), box(0.26, 0.1, 0.12, patch, x * 1.35, 1.56, 0.9))
-  }
-  fuse(cow)
-  return cow
+export function makeSky() {
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(800, 24, 16), new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, depthTest: false, uniforms: { low: { value: new THREE.Color(SKY) }, high: { value: new THREE.Color(0x7fa6c4) }, sun: { value: new THREE.Vector3(70, 95, 45).normalize() } },
+    vertexShader: 'varying vec3 d; void main() { d = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `varying vec3 d; uniform vec3 low; uniform vec3 high; uniform vec3 sun;
+float h(vec2 p) { p = fract(p * vec2(0.1031, 0.1137)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
+float n(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h(i), h(i + vec2(1, 0)), f.x), mix(h(i + vec2(0, 1)), h(i + vec2(1, 1)), f.x), f.y); }
+void main() {
+  vec3 v = normalize(d); float y = max(v.y, 0.0);
+  vec3 c = mix(low, high, smoothstep(0.02, 0.6, y));
+  vec2 p = v.xz / (y + 0.16) * 1.6; float cloud = n(p) * 0.5 + n(p * 2.1) * 0.3 + n(p * 4.3) * 0.2;
+  c = mix(c, vec3(0.93, 0.94, 0.94), smoothstep(0.52, 0.8, cloud) * smoothstep(0.06, 0.3, y) * 0.7);
+  c += vec3(1.0, 0.86, 0.62) * (pow(max(dot(v, sun), 0.0), 40.0) * 0.35);
+  gl_FragColor = vec4(c, 1.0);
+  #include <colorspace_fragment>
+}`,
+  }))
+  sky.renderOrder = -10; sky.frustumCulled = false
+  return sky
 }
