@@ -451,12 +451,12 @@ $('search').addEventListener('submit', e => {
   const q = $<HTMLInputElement>('place').value.trim()
   if (!q || go.disabled && area) return
   target = null; $('challenge').hidden = true
-  void load(async () => loadArea(await findPlace(q)), 'Building your streets. This can take 10 seconds.')
+  void load(async () => loadArea(await findPlace(q)), 'Building your streets. This takes 10 to 30 seconds.')
 })
 $('near').addEventListener('click', () => {
   if (go.disabled && area) return
   target = null; $('challenge').hidden = true
-  void load(async () => loadArea(await whereAmI()), 'Finding your streets. This can take 10 seconds.')
+  void load(async () => loadArea(await whereAmI()), 'Finding your streets. This takes 10 to 30 seconds.')
 })
 go.addEventListener('click', startRace)
 $('roam').addEventListener('click', startExplore)

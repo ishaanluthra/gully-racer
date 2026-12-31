@@ -249,7 +249,7 @@ export class Signals {
         }
       }
     }
-    this.group.add(...boxes.meshes())
+    for (const mesh of boxes.meshes()) this.group.add(mesh)
     const m = new THREE.Matrix4()
     for (const light of ['red', 'amber', 'green'] as Light[]) {
       const mesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.16, 10, 8), new THREE.MeshBasicMaterial(), Math.max(1, heads.length))
@@ -371,7 +371,7 @@ export function barricades(track: Track) {
     for (const q of [L, R]) boxes.post(q, 0.09, 0, 1.4, hex(0xf2c230))
   }
   const group = new THREE.Group()
-  group.add(...boxes.meshes())
+  for (const mesh of boxes.meshes()) group.add(mesh)
   return { group, spots: spots.map(s => s.p) }
 }
 
