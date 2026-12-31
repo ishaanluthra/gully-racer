@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { dist } from '../src/geo'
 import { Ground, speedOf, step, steerTowards, type Body } from '../src/drive'
-import { parseArea, searchSteps, type Area } from '../src/osm'
+import { parseArea, readPin, searchSteps, type Area } from '../src/osm'
 import { barricadeSpots, parkedCars } from '../src/street'
 import { advance, along, makeTrack } from '../src/track'
 
@@ -79,4 +79,15 @@ describe('driving', () => {
 it('falls back from a building to its area, but never to the city alone', () => {
   expect(searchSteps('Some Kunj, Hauz Khas, Delhi')).toEqual(['Some Kunj, Hauz Khas, Delhi', 'Kunj Hauz Khas Delhi', 'Hauz Khas Delhi', 'Khas Delhi'])
   expect(searchSteps('Delhi')).toEqual(['Delhi'])
+})
+
+it('reads coordinates and Google Maps links', () => {
+  const at = (s: string) => { const p = readPin(s); return p && [p.lat, p.lon] }
+  expect(at('28.6304, 77.3721')).toEqual([28.6304, 77.3721])
+  expect(at('(-33.8568, 151.2153)')).toEqual([-33.8568, 151.2153])
+  expect(at('https://www.google.com/maps/@28.6304,77.3721,17z')).toEqual([28.6304, 77.3721])
+  expect(at('https://www.google.com/maps/place/JIIT/@28.63,77.37,17z/data=!3m1!4b1!4m6!3m5!1s0x0:0x0!8m2!3d28.6304!4d77.3721')).toEqual([28.6304, 77.3721])
+  expect(at('https://www.google.com/maps?q=28.6304%2C77.3721')).toEqual([28.6304, 77.3721])
+  expect(at('Sector 62, Noida')).toBeNull()
+  expect(at('https://maps.app.goo.gl/abc123')).toBeNull()
 })

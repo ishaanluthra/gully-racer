@@ -145,7 +145,22 @@ export function searchSteps(query: string) {
   return steps
 }
 
+/** Reads plain coordinates or a full Google Maps link. The dropped pin wins over the middle of the screen. */
+export function readPin(text: string): Place | null {
+  let t = text.trim()
+  try { t = decodeURIComponent(t) } catch { /* not encoded */ }
+  const n = '(-?\\d{1,3}(?:\\.\\d+)?)'
+  const m = t.match(new RegExp(`!3d${n}!4d${n}`)) ?? t.match(new RegExp(`[?&](?:q|query|ll)=(?:loc:)?${n},\\s*${n}`))
+    ?? t.match(new RegExp(`@${n},${n}`)) ?? t.match(new RegExp(`^\\(?${n}\\s*,\\s*${n}\\)?$`))
+  if (!m) return null
+  const lat = Number(m[1]), lon = Number(m[2])
+  return Math.abs(lat) <= 85 && Math.abs(lon) <= 180 ? { name: 'Your pin', lat, lon } : null
+}
+
 export async function findPlace(query: string): Promise<Place> {
+  const pin = readPin(query)
+  if (pin) return pin
+  if (/^https?:\/\//.test(query)) throw new Error('That link hides its location. In Google Maps, right-click the spot, copy the numbers and paste them here.')
   for (const [i, q] of searchSteps(query).entries()) {
     if (i) await new Promise(r => setTimeout(r, 1100)) // the search service allows one request a second
     const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`)
@@ -153,18 +168,26 @@ export async function findPlace(query: string): Promise<Place> {
     const [hit] = await res.json()
     if (hit) return { name: String(hit.display_name).split(',').slice(0, 2).join(','), lat: +hit.lat, lon: +hit.lon }
   }
-  throw new Error(`Couldn't find "${query}". Try the area and city, or use Near me.`)
+  throw new Error(`Couldn't find "${query}". Try the area and city, or paste a Google Maps link.`)
 }
 
-export function whereAmI(): Promise<Place> {
-  return new Promise((done, fail) => {
-    if (!navigator.geolocation) return fail(new Error('This browser cannot share a location. Type a place instead.'))
-    navigator.geolocation.getCurrentPosition(
-      p => done({ name: 'Your streets', lat: p.coords.latitude, lon: p.coords.longitude }),
-      () => fail(new Error('Could not get your location. Allow it in the browser, or type a place.')),
-      { enableHighAccuracy: true, timeout: 15000 },
-    )
-  })
+export async function whereAmI(): Promise<Place> {
+  const paste = 'In Google Maps, right-click your street, copy the numbers and paste them above.'
+  if (!navigator.geolocation) throw new Error(`This browser can't share a location. ${paste}`)
+  const ask = (o: PositionOptions) => new Promise<GeolocationPosition>((done, fail) => navigator.geolocation.getCurrentPosition(done, fail, o))
+  try {
+    // Exact first. Computers without GPS often only manage the rough one.
+    const p = await ask({ enableHighAccuracy: true, timeout: 10000 }).catch((e: GeolocationPositionError) => {
+      if (e.code === e.PERMISSION_DENIED) throw e
+      return ask({ enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 })
+    })
+    if (p.coords.accuracy > 3000) throw new Error(`This computer only knows your city, not your street. ${paste}`)
+    return { name: 'Your streets', lat: p.coords.latitude, lon: p.coords.longitude }
+  } catch (e) {
+    if (e instanceof Error) throw e
+    const blocked = (e as GeolocationPositionError).code === 1
+    throw new Error(`${blocked ? 'This browser is blocking location.' : "This computer can't work out where it is."} ${paste}`)
+  }
 }
 
 const SERVERS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter']
