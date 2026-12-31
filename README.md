@@ -1,5 +1,7 @@
 # Gully Racer
 
+**[Play it in your browser](https://ishaanluthra.github.io/gully-racer/)**. No install, no sign-up.
+
 ![Driving an autorickshaw up to a green light at Connaught Place, New Delhi](docs/explore.jpg)
 
 Race autorickshaws through your own street. Type any address and the game builds it in 3D from open map data and satellite imagery. Race three rivals, or explore freely and find the real places around you.
@@ -35,5 +37,3 @@ Paste an address, coordinates or the Google Maps link from your browser's addres
 - Imagery: Esri, Maxar, Earthstar Geographics
 
 Before a public launch, the imagery needs a free Esri developer key and the address search needs its own service. Both public endpoints used now are for light use only.
-
-The height files can't be read straight from a browser, so the host must pass `/heights` on to Google. `vite.config.ts` does this locally and `vercel.json` does it on Vercel (not tried yet).

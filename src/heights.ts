@@ -38,18 +38,20 @@ export async function savedHeights(place: Place, url: string): Promise<Heights |
 /** Reads 64 kB at a time, not 1 kB. The library supports this, but its types leave it out. */
 const BLOCKS = { blockSize: 65536 } as object
 
+/** Google's storage API lets any website read public files. The plain download address does not. */
+const fileUrl = (path: string) => `https://storage.googleapis.com/storage/v1/b/open-buildings-temporal-data/o/${encodeURIComponent(path)}?alt=media`
+
 interface Source { uris: string[]; affineTransform: { translateX: number; translateY: number }; dimensions: { width: number } }
 
 /**
  * Measured building heights from Google Open Buildings (2023), read from satellite pictures. Good to a few metres.
- * `base` is where the files are reached: browsers are not allowed to read Google's bucket directly.
  */
-export async function loadHeights(place: Place, half: number, base = '/heights'): Promise<Heights | null> {
+export async function loadHeights(place: Place, half: number): Promise<Heights | null> {
   // A place's heights never change, so keep them in the browser for the next visit.
   const store = await globalThis.caches?.open('gully-heights').catch(() => null), key = `/saved-heights/${place.lat.toFixed(5)},${place.lon.toFixed(5)}`
   const old = await store?.match(key)
   if (old) return sampler(place, unpack(await old.arrayBuffer()))
-  const g = await fetchGrid(place, half, base)
+  const g = await fetchGrid(place, half)
   if (g && store) {
     const keys = await store.keys()
     for (const k of keys.slice(0, Math.max(0, keys.length - 19))) await store.delete(k)
@@ -63,7 +65,7 @@ function unpack(buf: ArrayBuffer): Grid {
   return { zone, x0, y1, w, h, data: new Uint8Array(buf, 40) }
 }
 
-export async function fetchGrid(place: Place, half: number, base: string): Promise<Grid | null> {
+export async function fetchGrid(place: Place, half: number): Promise<Grid | null> {
   const zone = Math.floor((place.lon + 180) / 6) + 1, epsg = String((place.lat < 0 ? 32700 : 32600) + zone)
   const kx = 111320 * Math.cos((place.lat * Math.PI) / 180), STEP = 2
   const utm = (p: V2) => toUtm(place.lat - p[1] / 111320, place.lon + p[0] / kx, zone)
@@ -73,14 +75,14 @@ export async function fetchGrid(place: Place, half: number, base: string): Promi
   let any = false
 
   await Promise.all((ZONES[epsg] ?? []).map(async prefix => {
-    const res = await fetch(`${base}/v1/manifests/${prefix}_EPSG_${epsg}_2023_06_30.json`)
+    const res = await fetch(fileUrl(`v1/manifests/${prefix}_EPSG_${epsg}_2023_06_30.json`))
     if (!res.ok) return
-    const m = await res.json(), folder = String(m.uriPrefix).replace('gs://open-buildings-temporal-data', base)
+    const m = await res.json(), folder = String(m.uriPrefix).replace('gs://open-buildings-temporal-data/', '')
     const band = (m.bands as { id: string }[]).findIndex(b => b.id === 'building_height')
     const hits = (m.tilesets[0].sources as Source[]).filter(({ affineTransform: t, dimensions: d }) =>
       t.translateX < x1 && t.translateX + d.width / 2 > x0 && t.translateY > y0 && t.translateY - d.width / 2 < y1)
     await Promise.all(hits.map(async s => {
-      const tiff = await fromUrl(new URL(folder + s.uris[0], globalThis.location?.href).href, BLOCKS)
+      const tiff = await fromUrl(fileUrl(folder + s.uris[0]), BLOCKS)
       const { translateX: tx, translateY: ty } = s.affineTransform, size = s.dimensions.width / 2
       const box = [Math.max(x0, tx), Math.max(y0, ty - size), Math.min(x1, tx + size), Math.min(y1, ty)]
       const cw = Math.round((box[2] - box[0]) / STEP), ch = Math.round((box[3] - box[1]) / STEP)
